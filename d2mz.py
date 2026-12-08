@@ -65,7 +65,10 @@ Derived from public reverse engineering of the Bruker BAF format
 (H3Jones/bruker-baf, itself derived from the R package 'rtms' by N. Twarog)
 and from the baf2sql knowledge of the kbaf2mzml project (bjonnh).
 
-Licence: GPL-3.0 (see LICENSE).
+Licence: PolyForm Noncommercial 1.0.0 (see LICENSE).
+Free for any noncommercial purpose (research, education, public
+organizations expressly covered). Commercial use (e.g. integration in
+a paid module) requires prior written permission from the author.
 """
 import argparse
 import base64
@@ -3605,7 +3608,7 @@ CITATION_TEXT = (
     "of, Stephane GREFF (IMBE, Aix-Marseille Universite).\n\n"
     "GREFF S. (2026). d2mz {version}: batch Bruker .d to mzML/mzXML "
     "converter with lock-mass recalibration and precursor re-phasing. "
-    "https://github.com/stephanegreff/d2mz (GPL-3.0 licence).\n\n"
+    "https://github.com/stephanegreff/d2mz (PolyForm-Noncommercial-1.0.0 licence).\n\n"
     "Funding: BeeMed project, ANSES PNR EST 22-EST-063.")
 
 
@@ -3628,7 +3631,7 @@ def write_citation(folder):
         "  Funding: BeeMed project, ANSES PNR EST 22-EST-063.\n"
         "version: \"%s\"\n"
         "date-released: \"%s\"\n"
-        "license: GPL-3.0\n"
+        "license: PolyForm-Noncommercial-1.0.0\n"
         "repository-code: \"https://github.com/stephanegreff/d2mz\"\n"
         "abstract: >\n"
         "  Batch converter for Bruker qTOF .d folders (BAF format) to\n"
@@ -3656,7 +3659,7 @@ def write_citation(folder):
         "                  Funding: BeeMed project, ANSES PNR EST\n"
         "                  22-EST-063},\n"
         "  url          = {https://github.com/stephanegreff/d2mz},\n"
-        "  license      = {GPL-3.0}\n"
+        "  license      = {PolyForm-Noncommercial-1.0.0}\n"
         "}\n" % (__date__[:4], __version__))
     with open(os.path.join(folder, 'CITATION.cff'), 'w') as f:
         f.write(cff)

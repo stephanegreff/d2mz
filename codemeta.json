@@ -12,13 +12,21 @@
       "affiliation": "IMBE, Aix-Marseille Universite, Marseille, France"
     }
   ],
-  "license": "https://spdx.org/licenses/GPL-3.0",
+  "license": "https://spdx.org/licenses/PolyForm-Noncommercial-1.0.0.html",
   "codeRepository": "https://github.com/stephanegreff/d2mz",
   "programmingLanguage": "Python",
-  "keywords": ["mass spectrometry", "mzML", "mzXML", "Bruker", "data conversion", "lock-mass recalibration", "metabolomics"],
+  "keywords": [
+    "mass spectrometry",
+    "mzML",
+    "mzXML",
+    "Bruker",
+    "data conversion",
+    "lock-mass recalibration",
+    "metabolomics"
+  ],
   "funder": {
     "@type": "Organization",
     "name": "ANSES - PNR EST (BeeMed 22-EST-063)"
   },
-  "dateModified": "2026-11-25"
+  "dateModified": "2026-12-09"
 }
