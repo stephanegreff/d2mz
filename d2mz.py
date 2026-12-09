@@ -86,7 +86,7 @@ import time
 import zlib
 from xml.sax.saxutils import escape, quoteattr
 
-__version__ = "2026-11-25_cp"
+__version__ = "2026-12-09_cq"
 
 LAST_RUN = {'n_warnings': 0, 'warnings': [],
            'n_errors': 0, 'errors': []}   # set by main()
@@ -244,7 +244,7 @@ def ce_label(ce, ceinfo=None):
     w = ce_window(ce)
     return 'ramp %s eV (factor 0.5 assumed)' % w if w else None
 
-__date__ = "2026-11-09"
+__date__ = "2026-12-09"
 
 # ============================================================ BAF reader (pure)
 
@@ -4544,6 +4544,12 @@ def main(argv=None):
                          'directly readable by MZmine, OpenMS and '
                          'msconvert; no effect on report.json or the '
                          'precursor tables)')
+    ap.add_argument('--gzip-both', action='store_true',
+                    help='with --gzip, ALSO write the uncompressed '
+                         '.mzML/.mzXML next to its .gz copy (both '
+                         'files stay in analyses/ -- e.g. the plain '
+                         'copy for a GNPS upload, the .gz for '
+                         'archiving)')
     ap.add_argument('--zip-output', action='store_true',
                     help='after conversion, also write ONE .zip archive '
                          'next to the output folder '
@@ -4953,18 +4959,27 @@ def main(argv=None):
                                 name.replace('.d', ''))
             written = []
             gzsfx = '.gz' if args.gzip else ''
-            if args.format in ('mzml', 'both'):
-                write_mzml(base + '.mzML' + gzsfx, specs, opts, name,
-                           start_stamp=acquisition_start_stamp(d),
-                           uv_traces=uv['traces'], uv_apexes=uv['apexes'],
-                           retention_standards=rstds,
-                           extra_traces=uv['extras'],
-                           lc_method=uv.get('lc'))
-                written.append(base + '.mzML' + gzsfx)
-            if args.format in ('mzxml', 'both'):
-                write_mzxml(base + '.mzXML' + gzsfx, specs, opts, name,
-                            start_stamp=acquisition_start_stamp(d))
-                written.append(base + '.mzXML' + gzsfx)
+            # --gzip-both (v_cq): with --gzip, write the
+            # uncompressed .mzML/.mzXML NEXT TO the .gz copy
+            # (plain file e.g. for a GNPS upload, .gz for
+            # archiving -- both stay in analyses/)
+            suffixes = (['.gz', ''] if args.gzip and args.gzip_both
+                        else [gzsfx])
+            _stamp = acquisition_start_stamp(d)
+            for sfx in suffixes:
+                if args.format in ('mzml', 'both'):
+                    write_mzml(base + '.mzML' + sfx, specs, opts, name,
+                               start_stamp=_stamp,
+                               uv_traces=uv['traces'],
+                               uv_apexes=uv['apexes'],
+                               retention_standards=rstds,
+                               extra_traces=uv['extras'],
+                               lc_method=uv.get('lc'))
+                    written.append(base + '.mzML' + sfx)
+                if args.format in ('mzxml', 'both'):
+                    write_mzxml(base + '.mzXML' + sfx, specs, opts, name,
+                                start_stamp=_stamp)
+                    written.append(base + '.mzXML' + sfx)
             if prec_table:
                 with open(os.path.join(
                         tsv_dir,

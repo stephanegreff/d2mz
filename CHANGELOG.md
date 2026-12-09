@@ -3,6 +3,14 @@
 Versions are dated `YYYY-MM-DD_xx`. The version embedded in `d2mz.py`
 (`__version__`) always matches the git tag of the release.
 
+## 2026-12-09_cq
+- New `--gzip-both` option: with `--gzip`, write the compressed
+  `.mzML.gz` / `.mzXML.gz` files AND uncompressed copies of the mzML
+  files in the same conversion run (archival gz + plain uploads, e.g.
+  GNPS2 which rejects `.gz`, from one pass).
+- GUI: new checkbox writes both variants; `d2mz_gui.pyw` is now
+  shipped in the repository alongside `d2mz.py`.
+
 ## 2026-11-25_cp
 - **License change: GPL-3.0 -> PolyForm Noncommercial 1.0.0.**
   The code remains free to use, modify and redistribute for any

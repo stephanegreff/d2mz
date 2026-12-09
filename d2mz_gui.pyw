@@ -47,14 +47,17 @@ except ImportError:            # headless machine: allow import for testing
 
 
 def build_argvec(folder, fmt, precision, out=None, gz=False,
-                  zipout=False):
+                  zipout=False, gzboth=False):
     """Command-line equivalent of the GUI settings (used by tests).
     Polarity is detected automatically by d2mz itself. `out` is the
     optional single output folder for the whole queue (--out);
-    `zipout` adds --zip-output (archive the output folder)."""
+    `zipout` adds --zip-output (archive the output folder);
+    `gzboth` adds --gzip-both (with gz: uncompressed copies too)."""
     argvec = [folder, '--format', fmt, '--precision', precision]
     if gz:
         argvec.append('--gzip')
+    if gz and gzboth:
+        argvec.append('--gzip-both')
     if zipout:
         argvec.append('--zip-output')
     if out:
@@ -352,11 +355,20 @@ def make_gui(root):
                         value=b).grid(row=7, column=1 + i, sticky='w')
 
     var_gz = tk.BooleanVar(value=False)
+    var_gzboth = tk.BooleanVar(value=False)
     var_zipout = tk.BooleanVar(value=False)
     ttk.Checkbutton(frm, variable=var_gz,
                     text='Gzip converted files (.mzML.gz / .mzXML.gz, '
                          'lossless, read directly by MZmine)'
                     ).grid(row=8, column=0, columnspan=3, sticky='w',
+                           pady=(6, 0))
+    # v_cq (operator request 2026-12-09): ALSO write the
+    # uncompressed .mzML/.mzXML next to the .gz copies -- plain
+    # files ready for a GNPS upload, no manual decompression
+    ttk.Checkbutton(frm, variable=var_gzboth,
+                    text='With Gzip, ALSO write the uncompressed '
+                         '.mzML/.mzML copies (ready for GNPS upload)'
+                    ).grid(row=9, column=0, columnspan=3, sticky='w',
                            pady=(6, 0))
     # v_bl: transfer/archiving option. MZmine still reads the flat
     # .mzML/.mzML.gz files; a .zip must be extracted first, which is
@@ -365,7 +377,7 @@ def make_gui(root):
                     text='Also write the output folder as ONE .zip '
                          'archive next to it (transfer/archiving; '
                          'the flat files stay for MZmine)'
-                    ).grid(row=9, column=0, columnspan=3, sticky='w',
+                    ).grid(row=10, column=0, columnspan=3, sticky='w',
                            pady=(6, 0))
 
     var_status = tk.StringVar(
@@ -373,11 +385,11 @@ def make_gui(root):
               'lock-mass recalibration uses the built-in Bruker sodium '
               'formate/acetate cluster series.')
     ttk.Label(frm, textvariable=var_status, wraplength=600,
-              foreground='#555').grid(row=10, column=0, columnspan=3,
+              foreground='#555').grid(row=11, column=0, columnspan=3,
                                       sticky='w', pady=(8, 2))
 
     txt = tk.Text(frm, height=10, width=80, state='disabled')
-    txt.grid(row=11, column=0, columnspan=3, sticky='nsew', pady=5)
+    txt.grid(row=12, column=0, columnspan=3, sticky='nsew', pady=5)
 
     def _log_insert(line):
         # touches the Text widget — main thread ONLY (v_bi:
@@ -474,7 +486,8 @@ def make_gui(root):
                     for folder in folders:
                         argvec = build_argvec(folder, fmt, prec, out,
                                                var_gz.get(),
-                                               var_zipout.get())
+                                               var_zipout.get(),
+                                               var_gzboth.get())
                         log_line('')
                         log_line('$ python3 d2mz.py ' + ' '.join(argvec))
                         try:

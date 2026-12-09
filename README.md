@@ -123,6 +123,8 @@ mirroring the Zenodo-ready archive layout:
 | `--format` | `both` | `mzml` / `mzxml` / `both` |
 | `--precision` | `32` | binary array float precision (32/64) |
 | `--no-compress` | off | disable zlib compression |
+| `--gzip` | off | write .mzML/.mzXML files gzipped (lossless) |
+| `--gzip-both` | off | with `--gzip`, ALSO write uncompressed copies of the mzML files (one run gives gz archival + plain files for GNPS2) |
 | `--uv-trace` | `254`, `365` | wavelengths (nm) of the two UV traces (repeatable) |
 | `--parabene` | — | retention-time standard, repeatable, e.g. `--parabene C4=12.34` (minutes); stored as mzML userParams + report. Automatic when a `parabens` run is in the folder (measured anchors) |
 | `--no-prec-correct` | off | disable precursor re-phasing |
