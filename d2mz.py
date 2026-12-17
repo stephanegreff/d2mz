@@ -86,7 +86,7 @@ import time
 import zlib
 from xml.sax.saxutils import escape, quoteattr
 
-__version__ = "2026-12-09_cq"
+__version__ = "2026-12-16h"
 
 LAST_RUN = {'n_warnings': 0, 'warnings': [],
            'n_errors': 0, 'errors': []}   # set by main()
@@ -96,8 +96,9 @@ LAST_RUN = {'n_warnings': 0, 'warnings': [],
 MIN_LOCK_POINTS = 7
 
 # Retention-index standard series, injected in the same sequences as the
-# samples ("parabens" runs). RI = 100 x number of carbons (gallic acid C6
-# -> 600, ... heptylparaben C14 -> 1400). The WHOLE homologous series up
+# samples ("parabens" runs). RI slots, one per hundred of the
+# paraben scale: GallAc 600, pHOHAc 700, MeParaben 800 ... HepParaben
+# 1400. The WHOLE homologous series up
 # to heptyl is integrated: anchors absent
 # from the run (short gradient, low ACN) are simply not matched and not
 # stamped -- whatever the chromatographic method, a wider gradient to
@@ -115,7 +116,48 @@ PARABEN_STANDARDS = [
     ('HexParaben', 221.1183, 223.1330, 1300),
     ('HepParaben', 235.1340, 237.1486, 1400),
 ]
-PARABEN_PPM = 15.0   # MS1 match window (recalibrated: plenty)
+PARABEN_PPM = 10.0   # MS1 match window - harmonized with
+                      # standards_bank_extraction (MZ_TOLERANCE_PPM,
+                      # strictest working value)
+# [2026-12-12_ct] anchor hardening, two real cases: (a) gallic acid
+# NOT in the mixture yet ('240219 POS' + '250203 extraits 2' parabens
+# runs): 'most intense within +-15 ppm' elected a solvent-front ion
+# at 0.27/1.09 min and STAMPED a false anchor into every mzML; (b)
+# pHOHAc in POS ('261106 HighEnergies', pre-monotonic _ch build):
+# junk at 13.59 min, spread 83.5 s over 4 runs. An anchor is now a
+# CHROMATOGRAPHIC PEAK or nothing:
+PARABEN_MIN_POINTS = 3     # consecutive-scan shape test: the ion must
+                           # be present on >= 3 scans of one
+                           # uninterrupted cluster (noise lives on
+                           # 1-2 scans; a real peak spans >= 4-6)
+UV_APEX_MAD_K     = 8.0    # [2026-12-14c] UV apex noise floor:
+                           # an apex must exceed median + K x MAD of
+                           # its trace (robust to one dominant
+                           # DOMINANT peak - the gallic-acid band of
+                           # the parabens runs, ~25x taller than the
+                           # paraben peaks (~139 vs 4.6-6.4 trace
+                           # units, NOT saturation) - unlike a
+                           # fraction-of-max cutoff)
+PARABEN_UV_TOL_S  = 30.0   # UV co-elution guard: an elected anchor
+                           # cluster must sit within this many seconds
+                           # of a UV apex of the same parabens run
+                           # (the series is UV-active, coincidental
+                           # solvent-front ions are not)
+PARABEN_MAX_GAP_S = 2.0    # cluster break: RT gap (s) between two
+                           # hits larger than this starts a new cluster
+PARABEN_GAP_FACTOR = 1.5   # [2026-12-14b] adaptive cluster break: the
+                           # effective tolerance is
+                           # max(PARABEN_MAX_GAP_S, FACTOR x median MS1
+                           # interval of the run). Real case: the
+                           # HighEnergyCollision folder was acquired at
+                           # half the spectra rate (MS1 every 2.02 s vs
+                           # 1.06 s in Low Energy), and the fixed 2.0 s
+                           # break rejected EVERY anchor although the
+                           # peaks exist - the tolerance now follows
+                           # the actual cadence of each run.
+# [2026-12-14a] No inter-run spread threshold: a multi-run
+#                 anchor is always KEPT, its RT = the mean across
+#                 runs.
 
 # Precursor re-phasing search window (Da, half-width). The quadrupole can
 # only have isolated the true precursor within its isolation window
@@ -141,8 +183,22 @@ CE_WINDOWS = {10.0: (5.0, 10.0), 20.0: (10.0, 20.0), 40.0: (20.0, 40.0),
 
 
 def ce_window(ce):
-    """Return 'lo-hi' (eV) for the recorded CollisionSweep setpoint, or None."""
-    w = CE_WINDOWS.get(ce)
+    """Return 'lo-hi' (eV) for the recorded CollisionSweep setpoint, or None.
+    [2026-12-16c] Ignored-.d diagnostic: find_d_folders now reports what an
+    ignored .d folder actually CONTAINS (file/subfolder counts + first
+    entry names), so a partial copy vs a nested/unusual layout is told
+    apart at a glance in the log and in the NOT converted recap.
+    [2026-12-16b] Bruker stores the per-scan CE SIGNED (negative in
+    negative polarity) while CE_WINDOWS is keyed by POSITIVE ramp tops,
+    so the lookup used to fail on every NEG scan and the d2mz:ce_window
+    userParam was silently absent from all negative-mode mzML (real case:
+    lots Isol A/B NEG 37653/37654/37655/37656). The lookup now uses
+    abs(ce): NEG files carry the same positive 'lo-hi' window as POS
+    ones. The SIGNED setpoint stays untouched in the MS:1000045 cvParam
+    and in the d2mz:collision_energy label (faithful to the acquisition)."""
+    if ce is None:
+        return None
+    w = CE_WINDOWS.get(abs(ce))
     return '%g-%g' % w if w else None
 
 
@@ -244,7 +300,113 @@ def ce_label(ce, ceinfo=None):
     w = ce_window(ce)
     return 'ramp %s eV (factor 0.5 assumed)' % w if w else None
 
-__date__ = "2026-12-09"
+
+def _sweep_groups(spectra):
+    """Split MS2 scans into CollisionSweep groups: maximal runs of
+    consecutive MS2 scans sharing the same precursor m/z. Every scan
+    carries >= 2 ms level and a precursor m/z (scans without a
+    precursor never take part in CE inference)."""
+    ms2 = [sp for sp in spectra
+           if sp.get('ms_level', 1) >= 2 and sp.get('precursor_mz') is not None]
+    groups, cur = [], []
+    for sp in ms2:
+        split = False
+        if cur:
+            if abs(sp['precursor_mz'] - cur[-1]['precursor_mz']) > 1e-4:
+                split = True
+            else:
+                # same precursor: a new sweep starts when the CE
+                # sequence restarts (sweep tops strictly increase)
+                prev, this = cur[-1].get('ce'), sp.get('ce')
+                if prev is not None and this is not None and abs(this) <= abs(prev):
+                    split = True
+        if split:
+            groups.append(cur)
+            cur = []
+        cur.append(sp)
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def infer_missing_collision_energies(specra, opts=None, log=print):
+    """[2026-12-16g] A single MS2 scan recorded WITHOUT a collision
+    energy makes the GNPS2 MSMS-Chooser workflow silently drop the
+    WHOLE mzML file (loaded, zero candidates, no error -- real case:
+    IsorhamnGluc 37310, scan 5247 of a 100-200 eV window run; every
+    conversion since November was rejected). The BAF occasionally
+    stores no Collision_Energy_Act for one scan of a sweep group; the
+    gap is now closed BEFORE writing:
+
+    1. sweep-context inference: the missing scan inherits the CE step
+       its group does NOT show yet, taken from the acquisition-wide
+       most common CE sequence (every sweep group walks the same
+       step list, e.g. 120/140/160/180/200 eV tops);
+    2. the inferred value is flagged in the mzML as
+       d2mz:ce_inferred="sweep-context" (transparent to MS software,
+       explicit for audits);
+    3. post-inference gate: scans STILL without a CE trigger a loud
+       warning naming every offending scan -- a converter must never
+       emit a silent workflow-killer.
+
+    Returns (n_fixed, scan_ids_still_missing)."""
+    opts = opts or {}
+    groups = _sweep_groups(specra)
+    seqs = {}
+    for g in groups:
+        if not any(sp.get('ce') is not None for sp in g):
+            continue
+        seq = tuple(sorted({round(abs(sp['ce']), 6) for sp in g
+                            if sp.get('ce') is not None}))
+        seqs[seq] = seqs.get(seq, 0) + 1
+    # most common step sequence; ties broken by sequence length so a
+    # complete group outranks gap-truncated ones (mode = full window list)
+    mode = (max(seqs, key=lambda s: (seqs[s], len(s))) if seqs else None)
+    n_fixed, unresolved = 0, []
+    for g in groups:
+        missing = [sp for sp in g if sp.get('ce') is None]
+        if not missing:
+            continue
+        present = {round(abs(sp['ce']), 6) for sp in g
+                   if sp.get('ce') is not None}
+        # sign convention is per group (Bruker stores the CE signed,
+        # negative in negative polarity): inherit from the siblings
+        sgn = 1
+        for sp in g:
+            if sp.get('ce') is not None:
+                sgn = -1 if sp['ce'] < 0 else 1
+                break
+        # a group with NO CE-bearing sibling has no context: never
+        # invent a value there, leave the scan to the loud gate below
+        if not present:
+            continue
+        for top in (mode or ()):
+            if round(top, 6) not in present and missing:
+                sp = missing.pop(0)
+                sp['ce'] = top * sgn
+                sp['ce_label'] = ce_label(sp['ce'], opts.get('ce_info'))
+                sp['ce_inferred'] = 'sweep-context'
+                n_fixed += 1
+        unresolved.extend(sp['scan_index'] for sp in missing)
+    if n_fixed:
+        log('[d2mz %s] collision energy inference: %d MS2 scan(s) had '
+            'no recorded CE (BAF gap) -- restored from sweep context '
+            '(flagged d2mz:ce_inferred="sweep-context")'
+            % (__version__, n_fixed))
+    if unresolved:
+        log('*' * 72)
+        log('[d2mz %s] WARNING: %d MS2 scan(s) STILL carry no collision '
+            'energy after inference: %s' % (__version__, len(unresolved),
+                                            unresolved))
+        log('  Downstream GNPS2 MSMS-Chooser is known to silently drop '
+            'the WHOLE file for a single CE-less MS2 scan.')
+        log('  Reconvert, or inspect the acquisition, before uploading '
+            'this output to MSMS-Chooser.')
+        log('*' * 72)
+    return n_fixed, unresolved
+
+
+__date__ = "2026-12-12"
 
 # ============================================================ BAF reader (pure)
 
@@ -2279,8 +2441,24 @@ def hystar_lc_method(d_folder):
                       r'\s*/><Value value="([-\d.]+)', txt)
         if m:
             oven = float(m.group(1))
+        # [2026-12-16h] Column description from the HyStar method
+        # <ColumnInfo> element -- present in the schema but EMPTY on our
+        # acquisitions; when the field carries text (manually entered or
+        # by another site), it becomes d2mz:lc_column in every mzML.
+        column = None
+        mc = re.search(r'<ColumnInfo>(.*?)</ColumnInfo>', txt, re.S)
+        if mc:
+            cinfo = mc.group(1)
+            cols = re.findall(r'<Column[^>]*>(.*?)</Column>',
+                              cinfo, re.S)
+            cand = ' / '.join(re.sub(r'<[^>]+>', '', c).strip()
+                              for c in cols) if cols else \
+                re.sub(r'<[^>]+>', ' ', cinfo).strip()
+            if cand:
+                column = re.sub(r'\s+', ' ', cand)
         return dict(solvents=solvents, flow=flow, gradient=grad,
                     curve=(curve[0] if curve else None), oven_c=oven,
+                    column=column,
                     t_end=max(t for pts in grad.values()
                               for t, _ in pts))
     return None
@@ -2466,18 +2644,67 @@ def uv_traces_from_scans(scans, wavelengths):
     return traces
 
 
+def _trace_uv_defectueuse(serie):
+    """[2026-12-12_de] REAL 2018 DAD DEFECT AT THE CHROMATOGRAM LEVEL
+    (bank lineage - trace_uv_defectueuse, validated on the same
+    files): a channel with an INVERTED gain goes DOWN where a real
+    compound elutes (a negative absorbance at an apex is physically
+    impossible): its dominant excursion is DOWNWARD, the min far
+    below the baseline median while the max is not."""
+    if len(serie) < 10:
+        return False
+    tri = sorted(a for _, a in serie)
+    med = tri[len(tri) // 2]
+    mad = 1.4826 * sorted(abs(a - med) for a in tri)[len(tri) // 2]
+    haut = tri[-1] - med
+    bas = med - tri[0]
+    return (bas > 2.0 * haut
+            and bas > 6.0 * (mad if mad > 1e-9 else 1e-9))
+
+
+def corriger_trace_uv_defectueuse(pts):
+    """[2026-12-12_de] Sign-correct an inverted-gain UV trace before
+    apex detection (bank lineage - corriger_traces_uv): v -> base +
+    |v - base| with base = median of the trace. Without this, a
+    defective channel yields ONE junk apex for the whole run and
+    the UV co-elution guard starves (real case: the 8 November
+    parabens runs, 1 apex each, real peaks at 8-15 min rejected
+    as 'uv')."""
+    vals = sorted(a for _, a in pts)
+    base = vals[len(vals) // 2]
+    return [(t, base + abs(a - base)) for t, a in pts]
+
+
 def uv_apices(trace, rel_threshold=0.05):
-    """Interior local maxima of a UV trace, above rel_threshold of the
-    trace maximum. Returns [(rt, intensity)] (chromatographic apexes)."""
+    """Interior local maxima of a UV trace, above a NOISE-FLOOR
+    threshold: median + UV_APEX_MAD_K x MAD of the trace.
+    [2026-12-14c] The historical rel_threshold-of-MAX rule starved on
+    the real HighEnergyCollision parabens runs: the GALIC ACID band
+    (first anchor of the series, ~2.4 min) is NOT saturated, simply
+    ~25x TALLER than its neighbours (~139 trace units vs ~4.6-6.4
+    for the paraben peaks, i.e. 3.3-4.6% of the max), just BELOW
+    the 5%-of-max cutoff -> only the gallic-acid apex survived, the
+    UV co-elution guard starved, and coincidental ions coeluting in
+    the gallic-acid band were elected as false anchors. The MAD floor (~0.38 on that trace)
+    passes the real paraben peaks with a 12x margin and keeps the
+    baseline noise out, whatever the gallic-acid amplitude.
+    The max-relative rule only survives as a fallback for a
+    degenerate flat trace (MAD ~ 0). Returns [(rt, intensity)]."""
     n = len(trace)
     if n < 3:
         return []
-    mx = max(v for _, v in trace)
+    vals = sorted(v for _, v in trace)
+    med = vals[n // 2]
+    mad = 1.4826 * sorted(abs(v - med) for v in vals)[n // 2]
+    if mad > 1e-9:
+        seuil = med + UV_APEX_MAD_K * mad
+    else:                       # degenerate flat trace
+        seuil = rel_threshold * max(v for _, v in trace)
     out = []
     for i in range(1, n - 1):
         rt, v = trace[i]
         if v > trace[i - 1][1] and v >= trace[i + 1][1] \
-                and v >= rel_threshold * mx:
+                and v >= seuil:
             out.append((rt, v))
     return out
 
@@ -2491,60 +2718,270 @@ def uv_apex_spectra(scans, apex_rts):
     return out
 
 
-def measure_parabene_anchors(specs, polarity):
+def _monotonic_anchor_subset(anchors, log=print, capture=None,
+                             ctx="(batch)"):
+    """Retention anchors must elute in strictly increasing RT when ordered
+    by RI. A false match (weak ion, junk peak picked as 'most intense')
+    breaks the order and would be written into every mzML of the batch as
+    a d2mz:retention_standard userParam. Keep the longest RI-ordered
+    subsequence with strictly increasing rt_sec and DROP the offenders
+    (2026-12-10_cr, ported to the _cq base
+    as 2026-12-12_cs): a dropped anchor is a missing anchor, never a wrong
+    one."""
+    best_end, best_len = {}, {}
+    prev = {}
+    for i, a in enumerate(anchors):
+        best_len[i], prev[i] = 1, -1
+        for j in range(i):
+            if (anchors[j]['rt_sec'] < a['rt_sec']
+                    and best_len[j] + 1 > best_len[i]):
+                best_len[i], prev[i] = best_len[j] + 1, j
+    end = max(best_len, key=lambda i: best_len[i]) if anchors else -1
+    keep = []
+    while end >= 0:
+        keep.append(end); end = prev[end]
+    keep.reverse()
+    dropped = [a for i, a in enumerate(anchors) if i not in keep]
+    for a in dropped:
+        log('  ! retention anchor DROPPED (non-monotonic RT): %s at %.4f min '
+            '-> false match (the anchor set stays monotonic)'
+            % (a['name'], a['rt_sec'] / 60.0))
+        if capture is not None:
+            _rstd_excl_add(capture, a['name'], ctx, 'monotonic',
+                           'elected at %.4f min but breaks the RT/RI '
+                           'elution order -> dropped (false match)'
+                           % (a['rt_sec'] / 60.0))
+    return [a for i, a in enumerate(anchors) if i in keep]
+
+
+def _uv280_of(uv_traces, max_pts=1000):
+    """[2026-12-12_cx] UV trace of a parabens run, embedded in every
+    standard mzML: a GNPS/MassIVE deposit NEVER includes the parabens
+    files, so each standard mzML must carry the raw chromatogram of
+    its contributing runs. The 280 nm trace wins when present, else
+    the first UV trace; decimated to <= max_pts points (the EIC in
+    the anchor param keeps the MS side at full resolution)."""
+    if not uv_traces:
+        return None, None
+    items = sorted(uv_traces.items())
+    pick = next(((l, p) for l, p in items if '280' in str(l)), None)
+    if pick is None:
+        pick = next(((l, p) for l, p in items if p), (None, None))
+    lbl, pts = pick
+    # defensive: only real (rt, value) pairs - a trace with another
+    # structure is skipped, it can never crash the conversion
+    pts = [p for p in pts
+           if isinstance(p, (tuple, list)) and len(p) == 2]
+    if not pts:
+        return None, None
+    step = max(1, (len(pts) + max_pts - 1) // max_pts)
+    return lbl, pts[::step]
+
+
+def measure_parabene_anchors(specs, polarity, capture=None, ctx="",
+                             uv_rts=None, prior=None):
     """Retention-index standards measured on a converted 'parabens' run.
 
-    For each standard of the series, the most intense recalibrated MS1
-    peak within PARABEN_PPM of the expected ion gives the retention-time
-    anchor: [M-H]- in negative, [M+H]+ in positive. Returns
-    [{name, rt_sec, mz, ri, ion}].
+    For each standard of the series, every MS1 cluster of >= 3
+    consecutive scans within PARABEN_PPM of the expected ion is a
+    candidate ([M-H]- in negative, [M+H]+ in positive). The UV
+    co-elution guard keeps the candidates sitting within
+    PARABEN_UV_TOL_S of a UV apex of the same run (an empty uv_rts
+    disables the guard), and the most intense valid cluster gives the
+    retention-time anchor. Standards with no cluster, or with clusters
+    but no UV-consistent one, are recorded as named exclusions.
+    Returns [{name, rt_sec, mz, ri, ion}].
     """
+    # [2026-12-14b] adaptive cluster break: the median interval
+    # between consecutive MS1 scans of THIS run sets the gap
+    # tolerance (max with the historical 2.0 s floor) - a run
+    # acquired at half the spectra rate keeps its real peaks
+    # electable, a fast run keeps the strict historical test
+    ms1_rts = sorted(sp['rt_sec'] for sp in specs
+                     if sp['ms_level'] == 1)
+    dts = [b - a for a, b in zip(ms1_rts, ms1_rts[1:])
+           if b > a]
+    med_ms1 = (sorted(dts)[len(dts) // 2]
+               if dts else 0.0)
+    gap_tol = max(PARABEN_MAX_GAP_S, PARABEN_GAP_FACTOR * med_ms1)
     anchors = []
     for name, mneg, mh, ri in PARABEN_STANDARDS:
         target, ion = (mneg, '[M-H]-') if polarity == 'negative' \
             else (mh, '[M+H]+')
-        best = None  # (intensity, rt, mz, ion)
+        hits = []   # (rt_sec, mz, intensity) within the ppm window
         for sp in specs:
             if sp['ms_level'] != 1:
                 continue
             for mz, inten in sp['peaks']:
                 if inten > 0 and abs(mz - target) / target * 1e6 \
                         <= PARABEN_PPM:
-                    if best is None or inten > best[0]:
-                        best = (inten, sp['rt_sec'], mz, ion)
-        if best is not None:
-            anchors.append(dict(name=name, rt_sec=best[1], mz=best[2],
-                                ri=ri, target=target, ion=ion))
-    return anchors
+                    hits.append((sp['rt_sec'], mz, inten))
+        # [2026-12-12_ct] chromatographic-shape test: cluster the hits
+        # in RT, keep the clusters of >= PARABEN_MIN_POINTS scans and
+        # elect the apex of the most intense cluster. Noise (1-2
+        # scans) produces no cluster and the anchor is MISSING, never
+        # wrong -- the gallic-acid-less parabens runs are the real
+        # case.
+        hits.sort(key=lambda h: h[0])
+        clusters = []   # every >= 3-point cluster is a CANDIDATE: the
+                        # UV co-elution guard decides which ones are
+                        # real (a coincidental solvent-front ion has
+                        # no UV peak), then the most intense VALID
+                        # cluster is elected
+        cluster = []
+        for h in hits:
+            if cluster and h[0] - cluster[-1][0] > gap_tol:
+                if len(cluster) >= PARABEN_MIN_POINTS:
+                    clusters.append(cluster)
+                cluster = []
+            cluster.append(h)
+        if cluster and len(cluster) >= PARABEN_MIN_POINTS:
+            clusters.append(cluster)
+        if not clusters:
+            if capture is not None:
+                _rstd_excl_add(capture, name, ctx, 'shape',
+                               'no chromatographic peak on this run '
+                               '(shape test: no cluster of >= 3 '
+                               'consecutive scans with gaps <= %.2f s, '
+                               'adapted to this run\'s MS1 cadence '
+                               '[median %.2f s x %.1f])'
+                               % (gap_tol, med_ms1,
+                                  PARABEN_GAP_FACTOR))
+            continue
+        valid = []
+        for cl in clusters:
+            top = max(cl, key=lambda c: c[2])
+            if not uv_rts:
+                valid.append((top[2], top[0], top[1], len(cl)))
+                continue
+            if min(abs(uv - top[0]) for uv in uv_rts) \
+                    <= PARABEN_UV_TOL_S:
+                valid.append((top[2], top[0], top[1], len(cl)))
+        if not valid:
+            if capture is not None:
+                top0 = max((max(cl, key=lambda c: c[2]) for cl in
+                            clusters), key=lambda c: c[2])
+                _rstd_excl_add(capture, name, ctx, 'uv',
+                               'cluster at %.4f min but no UV peak '
+                               'of the RI-standard run within +/- %.0f '
+                               's -> coincidental ions, dropped'
+                               % (top0[0] / 60.0, PARABEN_UV_TOL_S))
+            continue
+        best = max(valid)
+        # [2026-12-15a] CONSENSUS STEERING (harmonized with the
+        # bank 2026-12-15c): when the runs already converted (NEG
+        # first) measured this same anchor consistently, a
+        # reference RT exists - if THIS run elected an apex FAR
+        # from it but carries ANOTHER UV-consistent cluster right
+        # AT the reference, that cluster is re-elected instead
+        # (real case: p-hydroxybenzoic acid in POS runs - the true
+        # [M+H]+ peak loses the most-intense election to the
+        # in-source paraben fragments)
+        if prior:
+            _pr = next((p for p in prior
+                        if p.get('name') == name), None)
+            if _pr is not None and len(_pr.get('raw') or []) >= 2:
+                _prr = [r[1] for r in _pr['raw']]
+                if (max(_prr) - min(_prr)) <= 60.0:
+                    _prt = _pr['rt_sec']
+                    if abs(best[1] - _prt) > PARABEN_UV_TOL_S:
+                        _near = [v for v in valid
+                                 if abs(v[1] - _prt)
+                                 <= PARABEN_UV_TOL_S]
+                        if _near:
+                            _nb = max(_near)
+                            if _nb[1] != best[1]:
+                                print('  ! anchor %s on %s: elected '
+                                      'apex %.3f min is %.2f min '
+                                      'from the %d-run consensus '
+                                      '(%.3f min) -> RE-ELECTED the '
+                                      'UV-consistent cluster at '
+                                      '%.3f min (consensus steering)'
+                                      % (name, ctx, best[1] / 60.0,
+                                         abs(best[1] - _prt) / 60.0,
+                                         len(_prr), _prt / 60.0,
+                                         _nb[1] / 60.0))
+                                best = _nb
+        anchors.append(dict(name=name, rt_sec=best[1], mz=best[2],
+                            ri=ri, target=target, ion=ion,
+                            n_points=best[3],
+                            eic=hits))   # [2026-12-12_cw] the FULL
+                                             # extracted-ion
+                                             # chromatogram (every
+                                             # in-window peak of the
+                                             # run) travels with the
+                                             # anchor: the election
+                                             # is re-plottable from
+                                             # the mzML alone
+    return _monotonic_anchor_subset(anchors, capture=capture, ctx=ctx)
 
 
-def average_parabene_anchors(runs):
-    """Mean retention anchors over ALL the parabens runs of one mode:
-    several 'parabens' files in the
-    folder are all processed, and each anchor name is AVERAGED (rt and
-    mz) over the runs where it was found. Returns an anchor list with
-    source = 'mean of <runs>'.
+def _rstd_excl_add(exclus, anchor, run, kind, reason):
+    """[2026-12-12_cz] Named exclusions with reasons (bank lineage):
+    same anchor+run+kind -> the reason is REPLACED (the average is
+    recomputed after each parabens run, the last call carries the
+    definitive numbers)."""
+    for e in exclus:
+        if (e['anchor'] == anchor and e['run'] == run
+                and e['kind'] == kind):
+            e['reason'] = reason
+            return
+    exclus.append(dict(anchor=anchor, run=run, kind=kind,
+                       reason=reason))
+
+
+def average_parabene_anchors(runs, exclus=None):
+    """[2026-12-12_cu, S.G.] Mean retention anchors over ALL the
+    parabens runs of the folder, BOTH MODES MERGED: the retention
+    time of a parabens standard does not depend on the acquisition
+    polarity (same column, same gradient), so the POS and NEG runs
+    of one folder are pooled into ONE anchor set - a folder with
+    only a POS parabens run anchors the NEG files just as well.
+    The mz/ion kept per anchor is that of the run closest to the
+    mean RT (the ion itself differs by mode: [M+H]+ vs [M-H]-).
     runs: [(file_name, [anchor, ...]), ...]"""
     by_name = {}
     for fname, found in runs:
         for a in found:
             e = by_name.setdefault(a['name'], dict(
                 name=a['name'], ri=a['ri'], target=a['target'],
-                ion=a['ion'], rts=[], mzs=[], sources=[]))
+                ion=a['ion'], rts=[], mzs=[], ions=[], sources=[],
+                raw=[]))   # [2026-12-12_cv] RAW per-run measurements
             e['rts'].append(a['rt_sec'])
             e['mzs'].append(a['mz'])
+            e['ions'].append(a['ion'])
             e['sources'].append(fname)
+            e['raw'].append((fname, a['rt_sec'], a['mz'], a['ion'],
+                             a.get('eic') or []))
     out = []
     for name in sorted(by_name, key=lambda n: by_name[n]['ri']):
         e = by_name[name]
+        # [2026-12-14a] A multi-run anchor is ALWAYS kept: its RT
+        # = the mean across runs. The anchors are the RT stabiliser
+        # and a missing anchor inflates every interpolated RI
+        # around it. False matches are stopped by the shape test,
+        # the UV co-elution guard and the monotonic filter.
+        if len(e['rts']) > 1:
+            _spr = max(e['rts']) - min(e['rts'])
+            if _spr > 15.0:
+                print('  ~ retention anchor spread %.1f s over %d '
+                      'runs: %s -> KEPT, RT = mean across runs'
+                      % (_spr, len(e['rts']), name))
+        mean_rt = sum(e['rts']) / len(e['rts'])
+        _best = min(range(len(e['rts'])),
+                   key=lambda i: abs(e['rts'][i] - mean_rt))
         out.append(dict(
             name=name,
-            rt_sec=sum(e['rts']) / len(e['rts']),
-            mz=sum(e['mzs']) / len(e['mzs']),
-            ri=e['ri'], target=e['target'], ion=e['ion'],
+            rt_sec=mean_rt,
+            mz=e['mzs'][_best],        # representative run (see
+                                      # docstring: the ion differs
+                                      # by mode, the RT does not)
+            ri=e['ri'], target=e['target'], ion=e['ions'][_best],
             source=('mean of %s' % ', '.join(e['sources'])
-                    if len(e['sources']) > 1 else e['sources'][0])))
-    return out
+                    if len(e['sources']) > 1 else e['sources'][0]),
+            raw=e['raw']))   # the RAW per-run measurements travel
+                             # WITH the anchor
+    return _monotonic_anchor_subset(out, capture=exclus)
 
 
 def parse_parabenes(vals):
@@ -3141,7 +3578,7 @@ def encode_binary(values, precision=32, compress=True, big_endian=False):
 
 # ================================================================== mzML writer
 
-def _spectrum_mzml(sp, opts):
+def _spectrum_mzml(sp, opts, spec_pos=0):
     peaks = sp['peaks']
     n = len(peaks)
     mz = [p[0] for p in peaks]
@@ -3150,8 +3587,16 @@ def _spectrum_mzml(sp, opts):
     bpm = max(it) if it else 0.0
     bpv = mz[it.index(bpm)] if it and bpm > 0 else 0.0
     o = []
+    # [2026-12-16a] spectrum/@index is the 0-based POSITION in the
+    # document (mzML schema), while id stays the scan number.
     o.append('<spectrum index="%d" id="scan=%d" defaultArrayLength="%d">\n'
-             % (sp['scan_index'], sp['scan_index'], n))
+             % (spec_pos, sp['scan_index'], n))
+    # [2026-12-16a] mzML schema compliance: every spectrum must carry
+    # an explicit MS:1000579 (MS1 spectrum) or MS:1000580 (MSn
+    # spectrum) cvParam, right after the opening tag.
+    o.append('<cvParam cvRef="MS" accession="MS:%s" name="%s"/>\n'
+             % ('1000579' if sp['ms_level'] == 1 else '1000580',
+                'MS1 spectrum' if sp['ms_level'] == 1 else 'MSn spectrum'))
     o.append('<cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="%d"/>\n'
              % sp['ms_level'])
     o.append('<cvParam cvRef="MS" accession="MS:1000127" '
@@ -3172,8 +3617,15 @@ def _spectrum_mzml(sp, opts):
              'unitCvRef="UO" unitAccession="UO:0000031" unitName="unit minute"/>'
              '</scan></scanList>\n' % (sp['rt_sec'] / 60.0))
     if sp['ms_level'] >= 2 and sp.get('precursor_mz') is not None:
-        o.append('<precursorList count="1">')
-        o.append('<precursor spectrumRef="scan=%d">' % (sp.get('precursor_scan') or 0))
+        pscan = sp.get('precursor_scan')
+        # [2026-12-16a] spectrumRef="scan=0" pointed at a
+        # non-existent spectrum when precursor_scan is unknown;
+        # mzML makes the attribute optional, so omit it then.
+        if pscan:
+            o.append('<precursorList count="1">'
+                     '<precursor spectrumRef="scan=%d">' % pscan)
+        else:
+            o.append('<precursorList count="1"><precursor>')
         o.append('<isolationWindow><cvParam cvRef="MS" accession="MS:1000827" '
                  'name="isolation target m/z" value="%.10g" '
                  'unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/></isolationWindow>' % sp['precursor_mz'])
@@ -3196,6 +3648,9 @@ def _spectrum_mzml(sp, opts):
             if sp.get('ce_label'):
                 o.append('<userParam name="d2mz:collision_energy" value=%s/>'
                          % quoteattr(sp['ce_label']))
+            if sp.get('ce_inferred'):
+                o.append('<userParam name="d2mz:ce_inferred" value=%s/>'
+                         % quoteattr(sp['ce_inferred']))
         o.append('</activation></precursor></precursorList>\n')
     mz_enc = encode_binary(mz, opts['precision'], opts['compress'])
     it_enc = encode_binary(it, opts['precision'], opts['compress'])
@@ -3219,9 +3674,21 @@ def _spectrum_mzml(sp, opts):
 
 def write_mzml(path, spectra, opts, source_name, start_stamp=None,
                uv_traces=None, uv_apexes=None, retention_standards=None,
-               extra_traces=None, lc_method=None):
+               extra_traces=None, lc_method=None,
+               retention_uv_runs=None):
+    # [2026-12-16g] close BAF CE gaps before anything is written
+    infer_missing_collision_energies(spectra, opts)
     parts = []
-    add = parts.append
+    # [2026-12-16a] byte counter: indexedmzML offsets are BYTE
+    # offsets into the UTF-8 stream. Counting characters made every
+    # multi-byte character (e.g. 'é') shift the index by +1 each,
+    # which broke all random-access readers (MSMSChooser on GNPS2:
+    # "No Data Found" x3). add() now tracks the true byte position.
+    byte_pos = [0]
+
+    def add(s):
+        parts.append(s)
+        byte_pos[0] += len(s.encode('utf-8'))
     add('<?xml version="1.0" encoding="utf-8"?>\n')
     add('<indexedmzML xmlns="http://psi.hupo.org/ms/mzml">\n')
     add('<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">\n')
@@ -3230,7 +3697,7 @@ def write_mzml(path, spectra, opts, source_name, start_stamp=None,
         'URI="http://psidev.cvs.sourceforge.net/psidev/psi/psi-ms/ms-MsOntology.obo" '
         'version="4.1.0"/></cvList>\n')
     add('<fileDescription><fileContent>'
-        '<cvParam cvRef="MS" accession="MS:1000580" name="MS1 spectrum"/>'
+        '<cvParam cvRef="MS" accession="MS:1000579" name="MS1 spectrum"/>'
         '</fileContent><sourceFileList count="1">'
         '<sourceFile id="sf1" name=%s location="file:///">'
         '<cvParam cvRef="MS" accession="MS:1000768" name="Bruker BAF file"/>'
@@ -3322,6 +3789,11 @@ def write_mzml(path, spectra, opts, source_name, start_stamp=None,
         if lc_method.get('oven_c') is not None:
             add('<userParam name="d2mz:lc_column_oven" value=%s/>\n'
                 % quoteattr('setpoint %.1f C' % lc_method['oven_c']))
+        # [2026-12-16h] column description (HyStar <ColumnInfo>), when
+        # the method carries one -- empty field = no userParam written
+        if lc_method.get('column'):
+            add('<userParam name="d2mz:lc_column" value=%s/>\n'
+                % quoteattr(lc_method['column']))
     for a in (uv_apexes or []):
         # full UV spectrum at a chromatographic apex, as plain text the
         # mzML carries for ever -- ignored by MS software, readable by
@@ -3335,23 +3807,51 @@ def write_mzml(path, spectra, opts, source_name, start_stamp=None,
             % quoteattr('trace=%s; rt=%.4f min; data=%s'
                          % (a['trace'], a['rt_sec'] / 60.0, data)))
     stds = {}   # name -> value string; manual entries win by name
+    # [2026-12-12_cw, S.G.] ONE merged param per anchor: the reported
+    # value AND the raw per-run measurements AND the full EIC of each
+    # contributing run, so a bad reading can always be re-plotted
+    # from the mzML alone. The complete MS spectra and the UV/DAD
+    # traces (280 nm and every other channel) of each parabens run
+    # live in the run's OWN mzML (spectrumList + chromatogramList),
+    # already converted next to this file.
     for a in (retention_standards or []):
-        stds[a['name']] = (
-            'rt %.4f min; ri %d; mz %.4f (%s); source %s'
-            % (a['rt_sec'] / 60.0, a['ri'], a['mz'], a['ion'], a['source']))
+        val = ('rt %.4f min; ri %d; mz %.4f (%s); source %s'
+               % (a['rt_sec'] / 60.0, a['ri'], a['mz'], a['ion'],
+                  a['source']))
+        if a.get('raw'):
+            val += ' | raw: ' + '; '.join(
+                '%s rt %.4f min mz %.4f (%s) eic=(%s)' % (
+                    os.path.basename(f), rt / 60.0, mz, ion,
+                    ','.join('%.2fs:%.0f' % (e[0], e[2])
+                             for e in eic))
+                for f, rt, mz, ion, eic in a['raw'])
+        stds[a['name']] = val
     for pname, prt in (opts.get('parabenes') or []):
         stds[pname] = 'rt %.4f min' % prt
     for pname in sorted(stds):
         # run-level userParams: MS software transparently ignores them
         add('<userParam name="d2mz:retention_standard:%s" value=%s/>\n'
             % (escape(pname), quoteattr(stds[pname])))
+    for rname, (rlbl, rpts) in sorted(
+            (retention_uv_runs or {}).items()):
+        # [2026-12-12_cx] the RAW UV trace of each contributing
+        # parabens run, embedded in THIS file: the mzML stays
+        # self-contained for GNPS/MassIVE deposits, where the
+        # parabens files are never uploaded
+        add('<userParam name="d2mz:retention_standard_run:%s" '
+            'value=%s/>\n'
+            % (escape(rname), quoteattr(
+                'uv %s; %d pt(s); data=%s'
+                % (rlbl, len(rpts),
+                   ','.join('%.4f:%.5g' % (t / 60.0, v)
+                            for t, v in rpts)))))
     add('<spectrumList count="%d" defaultDataProcessingRef="dp1">\n' % len(spectra))
     offsets = []
     for k, sp in enumerate(spectra, 1):
         _progress(k, len(spectra), 'writing mzML')
         offsets.append((sp['scan_index'],
-                        sum(len(p) for p in parts)))
-        add(_spectrum_mzml(sp, opts))
+                        byte_pos[0]))
+        add(_spectrum_mzml(sp, opts, spec_pos=k - 1))
     _progress_end()
     add('</spectrumList>\n')
     # UV/DAD traces as mzML chromatograms: readers that do not request
@@ -3462,15 +3962,19 @@ def write_mzml(path, spectra, opts, source_name, start_stamp=None,
         rest = [e for e in ordered if _extra_rank(e[0]) != 0]
 
         def _write_extra(i, ds, wl, pts):
-            chrom_offsets.append((i, sum(len(p) for p in parts)))
-            # UV_VIS_2..n traces get the same readable id as
-            # UV1 (e.g. UV_254_nm) when the HyStar method holds the
-            # channel wavelength; raw UV_VIS_n only as a fallback.
+            # [2026-12-16a] offsets are byte positions and the idRef
+            # must be the chromatogram's real id (not "chromatogram=N").
+            # cid is computed BEFORE the header: the offset must point
+            # at the '<chromatogram' opening tag.
             m = re.match(r'(?i)UV_VIS_\d+$', ds.strip())
             if m and wl is not None:
                 cid = _chrom_id('%g nm' % wl, 'UV_')
             else:
                 cid = _chrom_id(ds)
+            chrom_offsets.append((cid, byte_pos[0]))
+            # UV_VIS_2..n traces get the same readable id as
+            # UV1 (e.g. UV_254_nm) when the HyStar method holds the
+            # channel wavelength; raw UV_VIS_n only as a fallback.
             _chrom_header(cid, i, len(pts))
             add('<userParam name="trace" value=%s/>\n' % quoteattr(ds))
             if wl is not None:
@@ -3482,8 +3986,10 @@ def write_mzml(path, spectra, opts, source_name, start_stamp=None,
         for ds, wl, pts in bpc:
             i = _write_extra(i, ds, wl, pts)
         for label, pts in uv:
-            chrom_offsets.append((i, sum(len(p) for p in parts)))
-            _chrom_header(_chrom_id(label, 'UV_'), i, len(pts))
+            cid = _chrom_id(label, 'UV_')
+            # [2026-12-16a] byte offset + real id as idRef
+            chrom_offsets.append((cid, byte_pos[0]))
+            _chrom_header(cid, i, len(pts))
             add('<userParam name="wavelength" value=%s/>\n'
                 % quoteattr(label))
             _chrom_arrays(pts)
@@ -3492,32 +3998,37 @@ def write_mzml(path, spectra, opts, source_name, start_stamp=None,
             i = _write_extra(i, ds, wl, pts)
         add('</chromatogramList>\n')
     add('</run>\n</mzML>\n')
+    # [2026-12-16a] indexListOffset must be the BYTE position of the
+    # '<indexList' opening tag itself, captured BEFORE it is written.
+    ilo = byte_pos[0]
     add('<indexList count="%d"><index name="spectrum">\n'
         % (2 if chrom_offsets else 1))
-    indexlist_open = '<indexList count="%d"><index name="spectrum">\n' \
-        % (2 if chrom_offsets else 1)
-    indexlist_open_len = len(indexlist_open)
     for scan_id, off in offsets:
         add('<offset idRef="scan=%d">%d</offset>\n' % (scan_id, off))
     add('</index>\n')
     if chrom_offsets:
         add('<index name="chromatogram">\n')
-        for i, off in chrom_offsets:
-            add('<offset idRef="chromatogram=%d">%d</offset>\n' % (i, off))
+        for cid, off in chrom_offsets:
+            add('<offset idRef=%s>%d</offset>\n'
+                % (quoteattr(cid), off))
         add('</index>\n')
     add('</indexList>\n')
-    add('<indexListOffset>%d</indexListOffset>\n'
-        % (sum(len(p) for p in parts) - indexlist_open_len))
-    body = ''.join(parts)
-    checksum = hashlib.sha1(body.encode('utf-8')).hexdigest()
+    add('<indexListOffset>%d</indexListOffset>\n' % ilo)
+    # [2026-12-16a] write in BINARY mode: text mode on Windows emits
+    # CRLF line endings, shifting every subsequent byte offset
+    # (a ~10-byte drift per spectrum was measured) and invalidating
+    # the whole index. The checksum is the SHA-1 of the UTF-8 body
+    # bytes actually written.
+    body = ''.join(parts).encode('utf-8')
+    checksum = hashlib.sha1(body).hexdigest()
     if path.endswith('.gz'):
-        f = gzip.open(path, 'wt', encoding='utf-8')
+        f = gzip.open(path, 'wb')
     else:
-        f = open(path, 'w', encoding='utf-8')
+        f = open(path, 'wb')
     with f:
         f.write(body)
-        f.write('<fileChecksum>%s</fileChecksum>\n' % checksum)
-        f.write('</indexedmzML>\n')
+        f.write(('<fileChecksum>%s</fileChecksum>\n'
+                 '</indexedmzML>\n' % checksum).encode('utf-8'))
 
 # ================================================================== mzXML writer
 
@@ -3556,6 +4067,8 @@ def _spectrum_mzxml(sp, opts):
 
 
 def write_mzxml(path, spectra, opts, source_name, start_stamp=None):
+    # [2026-12-16g] same CE gap gate on the mzXML path
+    infer_missing_collision_energies(spectra, opts)
     parts = []
     add = parts.append
     add('<?xml version="1.0" encoding="utf-8"?>\n')
@@ -3907,6 +4420,23 @@ def method_polarity(d_folder):
     return None
 
 
+def _nom_polarity(d_folder):
+    """Polarity of a .d folder: the .m declaration first, else the
+    _POS_/_NEG_ convention of the file name. Returns (polarity,
+    source) - source is 'method' | 'file name' | None. A wrong file
+    name never corrupts anything: the calibrant fit validates the
+    assumption itself (no match -> the file stays deferred)."""
+    m_pol = method_polarity(d_folder)
+    if m_pol:
+        return m_pol, 'method'
+    nm = os.path.basename(os.path.normpath(d_folder)).lower()
+    if re.search(r'(^|[^a-z])neg([^a-z]|$)', nm):
+        return 'negative', 'file name'
+    if re.search(r'(^|[^a-z])pos([^a-z]|$)', nm):
+        return 'positive', 'file name'
+    return None, None
+
+
 def fit_lock_model(d_folder, opts, log=print):
     """Light pre-pass: decode MS1 scans only, detect the polarity and fit
     the lock-mass model. Returns (polarity, model, cal, calib, reason) —
@@ -3921,11 +4451,15 @@ def fit_lock_model(d_folder, opts, log=print):
     _, sections = read_index(os.path.join(d_folder, 'analysis.baf_idx'))
     cal = read_calibration(os.path.join(d_folder, 'analysis.baf_xtr'))
     spectra_rows, steps, _ = load_spectra_table(d_folder, log)
+    _pol, _pol_src = _nom_polarity(d_folder)
+    if _pol_src == 'file name':
+        log('    polarity from file name (%s) - no .m declaration'
+            % _pol)
     if cal.get('mode') not in (4, 5):
         try:
             cal = fit_impact_calibration(
                 baf, sections, spectra_rows, steps, opts,
-                method_polarity(d_folder), log,
+                _pol, log,
                 method_reference_masses(d_folder))
         except CalibrantAbsentError as e:
             log('    calibrant absent (%s)' % e)
@@ -3941,7 +4475,7 @@ def fit_lock_model(d_folder, opts, log=print):
         # calibrant segment is applied unchanged to the whole file, the
         # same way as the reference extraction script.
         cal.pop('_impact_scans', None)
-        m_pol = method_polarity(d_folder)
+        m_pol = _pol
         polarity = m_pol or cal.get('polarity')
         if m_pol and cal.get('polarity') and m_pol != cal['polarity']:
             log('    WARNING: ladder polarity (%s) differs from the .m '
@@ -3949,6 +4483,7 @@ def fit_lock_model(d_folder, opts, log=print):
         calib = LockMassCalibrator([], opts['lock_ppm'], opts['min_lock'])
         calib.polarity = polarity
         calib.method_polarity = m_pol
+        calib.polarity_source = _pol_src or 'calibrant ladder'
         calib.segment_only = True
         calib.n_lock_pos = calib.n_lock_neg = 0
         log('    polarity: %s%s' % (
@@ -3975,6 +4510,7 @@ def fit_lock_model(d_folder, opts, log=print):
     calib.fit()
     calib.polarity = polarity
     calib.method_polarity = method_polarity(d_folder)
+    calib.polarity_source = _pol_src
     calib.n_lock_pos = len(calibs['positive'].points)
     calib.n_lock_neg = len(calibs['negative'].points)
     # (polarity, model, cal, fitted-calib) -- the caller reuses cal and
@@ -4140,6 +4676,13 @@ def convert_one(d_folder, opts, log=print, borrow_model=None,
                lc_gradient_str(lc),
                ('%.1f C' % lc['oven_c']) if lc['oven_c'] else 'n/a'))
     if uv_scans:
+        # [2026-12-12_de] DAD defect: sign-correct a downward trace
+        # BEFORE apex detection (see corriger_trace_uv_defectueuse)
+        for label, pts in list(uv_traces.items()):
+            if _trace_uv_defectueuse(pts):
+                uv_traces[label] = corriger_trace_uv_defectueuse(pts)
+                log('    UV trace %s DEFECTIVE (inverted gain): '
+                    'sign-corrected (median-baseline flip)' % label)
         apex_rts = []
         for label, pts in sorted(uv_traces.items()):
             for rt_a, inten_a in uv_apices(pts):
@@ -4356,15 +4899,77 @@ def convert_one(d_folder, opts, log=print, borrow_model=None,
         lc=lc)
 
 
+def _sqlite_valide(chemin):
+    """[2026-12-16e] A plausible analysis.sqlite cache: non-empty AND
+    starting with the SQLite magic header. Aborted baf2sql cache
+    generations leave 0-byte analysis.sqlite files behind; they made
+    _d_decodable say 'convertible' while the actual read then fell
+    back to the missing analysis.baf_idx and every conversion errored
+    out (real case: Raw_Standards_flavonoids_level_1_Low_energy)."""
+    try:
+        if os.path.getsize(chemin) == 0:
+            return False
+        with open(chemin, 'rb') as f:
+            return f.read(16) == b'SQLite format 3\x00'
+    except OSError:
+        return False
+
+
 def _d_decodable(full):
     """A .d folder d2mz can decode: either DataAnalysis already
     wrote analysis.sqlite, or the folder was never opened and the raw
     analysis.baf (+ its index) is enough for the baf-metadata fallback
-    of load_spectra_table."""
-    return (os.path.exists(os.path.join(full, 'analysis.sqlite'))
+    of load_spectra_table. [16e] a 0-byte / non-SQLite analysis.sqlite
+    is treated as ABSENT."""
+    return (_sqlite_valide(os.path.join(full, 'analysis.sqlite'))
             or (os.path.exists(os.path.join(full, 'analysis.baf'))
                 and os.path.exists(os.path.join(full,
                                                 'analysis.baf_idx'))))
+
+
+
+def _avertir_chemins_longs(d_folders, incomplete, log):
+    """[2026-12-16f] Windows MAX_PATH guard. A .d folder whose absolute
+    path exceeds ~230 characters breaks silently once file names push
+    the full path past the 260-character limit: os.path.exists() then
+    says analysis.baf is ABSENT although it is intact on disk (real
+    case 16/12/2026: 32 perfectly complete .d announced 'not
+    converted -- no analysis.baf' at 254+ characters). Warn loudly
+    and propose the fix BEFORE the user starts chasing ghosts."""
+    seuil = 230
+    longs = [p for p in list(d_folders) + list(incomplete)
+             if len(os.path.abspath(p)) > seuil]
+    if not longs:
+        return
+    pire = max(longs, key=lambda d: len(os.path.abspath(d)))
+    if log:
+        log('  ' + '!' * 70)
+        log('  !! LONG-PATH WARNING: %d .d folder(s) exceed %d characters '
+            'of path' % (len(longs), seuil))
+        log('  !!   %s  (%d characters)'
+            % (os.path.abspath(pire), len(os.path.abspath(pire))))
+        log('  !! Windows refuses to open files whose FULL path passes 260')
+        log('  !! characters: analysis.baf / analysis.baf_idx then look')
+        log('  !! ABSENT although they are intact (false "no analysis.baf").')
+        log('  !! FIX NOW: shorten the parent folder names or map a short')
+        log('  !! drive letter, e.g.  subst X: "<long data folder>"  and')
+        log('  !! convert X:\... instead of the long path.')
+        log('  ' + '!' * 70)
+
+
+def _d_probe(full):
+    """[2026-12-16c] Compact contents summary of a .d folder, for the
+    ignore diagnostic: how many files, how many subfolders, and the
+    first few entry names -- distinguishes a partial copy (empty or
+    near-empty folder) from an unusual nested layout at a glance."""
+    try:
+        entries = sorted(os.listdir(full))
+    except OSError as e:
+        return 'unreadable (%s)' % e
+    files = [e for e in entries if os.path.isfile(os.path.join(full, e))]
+    subs = [e for e in entries if os.path.isdir(os.path.join(full, e))]
+    shown = ', '.join(entries[:5]) + ('...' if len(entries) > 5 else '')
+    return '%d file(s), %d subfolder(s): %s' % (len(files), len(subs), shown)
 
 
 def find_d_folders(input_path, log=None):
@@ -4394,12 +4999,13 @@ def find_d_folders(input_path, log=None):
                 else:
                     incomplete.append(full)
         dirs[:] = [x for x in dirs if not x.startswith('.')]
+    _avertir_chemins_longs(out, incomplete, log)
     if log and incomplete:
         for p in incomplete:
             log('  !! %s: no analysis.sqlite and no analysis.baf -- '
                 'not a complete Bruker acquisition (interrupted or '
-                'partial copy?), ignored'
-                % os.path.basename(os.path.normpath(p)))
+                'partial copy?), ignored [contains %s]'
+                % (os.path.basename(os.path.normpath(p)), _d_probe(p)))
     return sorted(out), sorted(incomplete)
 
 
@@ -4712,7 +5318,7 @@ def main(argv=None):
                 (os.path.basename(os.path.normpath(_p)),
                  'no analysis.sqlite and no analysis.baf -- not a '
                  'complete Bruker acquisition (interrupted or partial '
-                 'copy?), ignored at scan'))
+                 'copy?), ignored at scan [contains %s]' % _d_probe(_p)))
         if not d_folders:
             if incomplete_d:
                 print('only INCOMPLETE .d folder(s) found under %s '
@@ -4835,8 +5441,20 @@ def main(argv=None):
         # the opposite-polarity files as well (same series, same
         # injection sequence) -- the ion label in the userParam says
         # which ion they were measured on.
-        rstds_by_pol = {}
-        rstds_runs = {}    # mode -> [(parabens file name, [anchors])]
+        # [2026-12-12_cu] POLARITY-FREE anchoring: ONE merged list
+        # for the whole folder - the parabens RT does not depend on
+        # the acquisition mode, every file of the batch (POS or NEG)
+        # receives the same anchor set.
+        rstds_all = None
+        rstds_runs = []    # [(parabens file name, [anchors])]
+        rstds_exclus = []  # [2026-12-12_cz] named exclusions (bank
+                           # lineage): every excluded anchor with its
+                           # run and reason -> report.json
+        rstds_uv = {}      # [2026-12-12_cx] parabens file -> (label,
+                           # [(rt, val), ...]): the RAW UV trace of
+                           # each contributing run travels in every
+                           # standard mzML (GNPS deposits never
+                           # include the parabens files)
         # conversion order: files with their OWN calibration first (in
         # folder order), DEFERRED files LAST so their calibration can be
         # borrowed from a same-mode (same polarity) file of the same
@@ -4844,14 +5462,20 @@ def main(argv=None):
         def _is_paraben(i):
             return 'paraben' in os.path.basename(
                 os.path.normpath(d_folders[i])).lower()
-        order = ([i for i, f_ in enumerate(fits)
-                  if f_[0] != 'deferred' and _is_paraben(i)] +
-                 [i for i, f_ in enumerate(fits)
-                  if f_[0] == 'deferred' and _is_paraben(i)] +
-                 [i for i, f_ in enumerate(fits)
-                  if f_[0] != 'deferred' and not _is_paraben(i)] +
-                 [i for i, f_ in enumerate(fits)
-                  if f_[0] == 'deferred' and not _is_paraben(i)])
+        # [2026-12-15a, S.G.] the NEG parabens runs convert FIRST
+        # (more sensitive than the POS ones, harmonized with the
+        # bank 2026-12-15c): their anchors are measured and
+        # validated BEFORE the POS parabens runs, so the consensus
+        # steering below always has a NEG-derived reference RT when
+        # a POS run elects out of consensus (stable sort, the
+        # original order is kept inside each group)
+        def _prio(i):
+            if _is_paraben(i):
+                _n = os.path.basename(os.path.normpath(
+                    d_folders[i])).lower()
+                return 0 if 'neg' in _n else 1
+            return 2 if fits[i][0] != 'deferred' else 3
+        order = sorted(range(len(fits)), key=_prio)
         cal_donors = {}
         for i, f_ in enumerate(fits):
             if f_[0] in ('deferred', None) or f_[2] is None:
@@ -4863,10 +5487,18 @@ def main(argv=None):
             fit_ = fits[i]
             bm, bf = borrowed[i]
             name = os.path.basename(os.path.normpath(d))
+            _pol_src = None   # polarity source of this file's fit
+            _pol_src = None   # polarity source of a borrowed fit
             t_file0 = time.time()
             prefit = (fit_[2], fit_[3]) if fit_[2] is not None else None
             if fit_[0] == 'deferred':
-                m_pol = method_polarity(d)
+                m_pol, _pol_src = _nom_polarity(d)
+                if _pol_src == 'file name':
+                    # the own fit already failed for this file: the
+                    # same resolved polarity picks the same-mode donor
+                    print('  [%d/%d] %s: polarity from file name (%s) '
+                          '- no .m declaration'
+                          % (di, n_df, name, m_pol))
                 donor = None
                 if m_pol and cal_donors.get(m_pol):
                     donor = cal_donors[m_pol][0]
@@ -4903,9 +5535,9 @@ def main(argv=None):
                          % (': ' + _why if _why else '')))
                     report['files'].append(
                         dict(name=name,
-                             error='no calibrant segment (Segment==2) '
-                                   'and no same-mode donor: not '
-                                   'converted'))
+                             error='no usable calibrant fit%s and no '
+                                   'same-mode donor: not converted'
+                                   % (': ' + _why if _why else '')))
                     continue
             else:
                 print('  [%d/%d] converting %s' % (di, n_df, name))
@@ -4923,31 +5555,56 @@ def main(argv=None):
                 # anchors ON THIS CONVERSION (no second pass) so every
                 # analysis file converted after receives them
                 pol_a = getattr(calib, 'polarity', None) or 'positive'
-                found = measure_parabene_anchors(specs, pol_a)
+                _uv_rts = sorted(
+                    a['rt_sec'] for a in (uv or {}).get('apexes') or []
+                    if isinstance(a, dict) and 'rt_sec' in a)
+                if len(_uv_rts) < 3:
+                    print('  ! only %d UV apex(es) on %s (defective '
+                          'DAD?): the UV co-elution guard is OFF '
+                          'for this run' % (len(_uv_rts), name))
+                    _uv_rts = None       # [2026-12-14c] the guard is
+                                        # REALLY off (before, the 1-2
+                                        # surviving apexes still
+                                        # gated the election: a lone
+                                        # front apex made every real
+                                        # peak fail the +/-30 s test)
+                found = measure_parabene_anchors(
+                    specs, pol_a, capture=rstds_exclus, ctx=name,
+                    uv_rts=_uv_rts, prior=rstds_all)
+                # [2026-12-12_cz] named exclusions (bank lineage):
+                # every anchor not elected on this run is recorded
+                # with its reason, and a run with no anchor at all
+                # is listed as contributing nothing
+                if not found:
+                    _rstd_excl_add(rstds_exclus, '(whole run)', name,
+                                   'empty',
+                                   '0 anchor on this run - empty/'
+                                   'unusable RI standard, contributes '
+                                   'nothing')
                 if found:
-                    # every parabens run of the mode contributes; the
-                    # AVERAGE per anchor name is what gets stamped
-                    rstds_runs.setdefault(pol_a, []).append(
-                        (name, found))
-                    rstds_by_pol[pol_a] = average_parabene_anchors(
-                        rstds_runs[pol_a])
-                    nruns = len(rstds_runs[pol_a])
-                    print('  parabens run (%s): %d anchors -> mode %s '
-                          'now averaged over %d run(s) (%s)'
-                          % (name, len(found), pol_a, nruns,
+                    # [2026-12-12_cu] every parabens run of the
+                    # folder contributes, whatever its mode; ONE
+                    # polarity-free AVERAGE per anchor name
+                    rstds_runs.append((name, found))
+                    _ul, _up = _uv280_of((uv or {}).get('traces') or {})
+                    if _up:
+                        rstds_uv[name] = (_ul, _up)
+                    rstds_all = average_parabene_anchors(
+                        rstds_runs, exclus=rstds_exclus)
+                    nruns = len(rstds_runs)
+                    print('  parabens run (%s): %d anchors -> '
+                          'folder-wide polarity-free set now '
+                          'averaged over %d run(s) (%s)'
+                          % (name, len(found), nruns,
                              ', '.join('%s %.3f min' % (
                                  a['name'], a['rt_sec'] / 60.0)
-                                 for a in rstds_by_pol[pol_a])))
+                                 for a in rstds_all)))
                 else:
                     print('  WARNING: %s: no parabene anchor matched '
                           'in this run' % name)
             pol_f = getattr(calib, 'polarity', None) or 'positive'
-            rstds = rstds_by_pol.get(pol_f)
-            if rstds is None:
-                # only one polarity had a parabens run: its anchors are
-                # used for this opposite-polarity file as well
-                other = [v for p, v in rstds_by_pol.items() if p != pol_f]
-                rstds = other[0] if other else []
+            rstds = rstds_all or []   # [2026-12-12_cu] one set for
+                                     # every file, POS and NEG alike
             # mzML and mzXML are
             # written FLAT in the analyses/ subfolder of the output
             # folder, and the precursor tables live in its
@@ -4973,6 +5630,7 @@ def main(argv=None):
                                uv_traces=uv['traces'],
                                uv_apexes=uv['apexes'],
                                retention_standards=rstds,
+                               retention_uv_runs=rstds_uv,
                                extra_traces=uv['extras'],
                                lc_method=uv.get('lc'))
                     written.append(base + '.mzML' + sfx)
@@ -5033,6 +5691,8 @@ def main(argv=None):
                 calibration_borrowed_from=getattr(
                     calib, 'calibration_borrowed_from', None)
                 or getattr(calib, 'borrowed_from', None),
+                polarity_source=_pol_src or getattr(
+                    calib, 'polarity_source', None),
                 uv_traces={l: len(p) for l, p in sorted(uv['traces'].items())},
                 extra_traces=[ds for ds, _wl, _p in uv['extras']],
                 lc_flow=(', '.join('%g min: %g ml/min' % fv
@@ -5050,10 +5710,12 @@ def main(argv=None):
         # retention standards: per mode, the AVERAGED anchors actually
         # stamped into the mzMLs + their RT variation across the
         # parabens runs of that mode
+        # [2026-12-12_cu] single 'all' section: the anchors are
+        # polarity-free, each per_run entry keeps its run's mode
         report['retention_standards'] = {}
-        for pol_a, runs in sorted(rstds_runs.items()):
+        if rstds_runs:
             per_name = {}
-            for fname, found in runs:
+            for fname, found, _pol in [(f, x, '') for f, x in rstds_runs]:
                 for a in found:
                     per_name.setdefault(a['name'], dict(
                         name=a['name'], ion=a['ion'], ri=a['ri'],
@@ -5082,7 +5744,55 @@ def main(argv=None):
                     rt_max=round(max(rts) / 60.0, 4),
                     rt_spread_s=round(spread, 2),
                     rt_stdev_s=round(stdev, 2)))
-            report['retention_standards'][pol_a] = anchors
+            report['retention_standards']['all'] = anchors
+        # [2026-12-15a, S.G.] CONSOLIDATED summary, harmonized with
+        # the bank report table (2026-12-15c): ONE entry per RI
+        # standard of the series, n runs / RT mean-min-max (2
+        # decimals) / variation in seconds / polarities / status -
+        # the anchor quality of the whole series reads at a glance,
+        # upstream of the per-file details
+        _excl_counts = {}
+        for e in (rstds_exclus or []):
+            _a = e.get('anchor')
+            if _a:
+                _excl_counts[_a] = _excl_counts.get(_a, 0) + 1
+        _pols_by_name = {}
+        for fname, found in rstds_runs:
+            for a in found:
+                _p = 'NEG' if 'neg' in fname.lower() else 'POS'
+                _pols_by_name.setdefault(a['name'],
+                                          set()).add(_p)
+        _per_name_now = {}
+        if rstds_runs:
+            for fname, found in rstds_runs:
+                for a in found:
+                    _per_name_now.setdefault(
+                        a['name'], []).append(a['rt_sec'])
+        summary = []
+        for _nm, _mneg, _mpos, _ri in PARABEN_STANDARDS:
+            _rts = sorted(_per_name_now.get(_nm, []))
+            _nex = _excl_counts.get(_nm, 0)
+            if not _rts:
+                _st = ('excluded on %d run(s)' % _nex
+                       if _nex else 'not measured this run')
+                summary.append(dict(name=_nm, ri=_ri, n_runs=0,
+                                    status=_st))
+                continue
+            summary.append(dict(
+                name=_nm, ri=_ri, n_runs=len(_rts),
+                rt_mean_min=round(sum(_rts) / len(_rts) / 60.0, 2),
+                rt_min_min=round(_rts[0] / 60.0, 2),
+                rt_max_min=round(_rts[-1] / 60.0, 2),
+                var_s=round((_rts[-1] - _rts[0]), 1),
+                polarities=sorted(_pols_by_name.get(_nm, [])),
+                status=('measured'
+                        + (' (+%d exclusion(s))' % _nex
+                           if _nex else ''))))
+        report['retention_standards']['summary'] = summary
+        # [2026-12-12_cz] every excluded anchor is named with its run
+        # and reason - a dropped anchor is visible, never silently gone
+        if rstds_exclus:
+            report['retention_standards']['excluded'] = rstds_exclus
         # 2026-11-25_cp: stamp the batch blocks BEFORE the per-series
         # dump -- report_<series>.json used to be written before
         # quality_gate/calibration were computed, so it carried neither
@@ -5097,6 +5807,11 @@ def main(argv=None):
         report['duration_s'] = round(time.time() - t_run0, 1)
         # the per-series report sits in the annexes/ subfolder
         # of the output folder, next to the CITATION files and TSV/
+        # [2026-12-16e] safety net: a series whose scan phase never
+        # materialised the output tree (queue reuse, second GUI pass)
+        # crashed HERE with FileNotFoundError on report_*.json -- the
+        # directory is (re)created instead of assumed
+        os.makedirs(os.path.dirname(report_path), exist_ok=True)
         with open(report_path, 'w') as f:
             json.dump(report, f, indent=2)
         if args.zip_output:

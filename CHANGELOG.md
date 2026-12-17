@@ -3,6 +3,84 @@
 Versions are dated `YYYY-MM-DD_xx`. The version embedded in `d2mz.py`
 (`__version__`) always matches the git tag of the release.
 
+## 2026-12-16h
+- **Column description in the mzML**: the `<ColumnInfo>` field of the
+  HyStar method (empty on our acquisitions, part of the method schema)
+  is now read and stamped as `d2mz:lc_column` in every converted file
+  when it carries a description - so the retention anchors travel with
+  their full chromatographic context, column included. Empty field =
+  no userParam, no behaviour change.
+
+## 2026-12-16g
+- **No-MS2-without-collision-energy invariant** (GNPS2 msmschooser
+  silently drops a whole mzML file if a single MS2 scan lacks a
+  collision energy cvParam). New `infer_missing_collision_energies`
+  pass runs at the head of the mzML/mzXML writers (idempotent):
+  a scan whose CE was never recorded by the BAF inherits the CE of
+  its sweep context (same precursor, consecutive scans, 5-window
+  scheme, signed-CE aware), stamped `d2mz:ce_inferred="sweep-context"`.
+  A group with no sibling carrying a CE is never invented. A loud
+  final guard lists any scan still lacking a CE with the explicit
+  msmschooser warning.
+
+## 2026-12-16f
+- **LONG-PATH WARNING** guard (Windows MAX_PATH 260): a .d folder
+  whose absolute path exceeds ~230 characters breaks silently
+  (analysis.baf reported absent while intact). Loud warning with
+  the fix proposal before conversion starts.
+
+## 2026-12-16e
+- A 0-byte or non-SQLite `analysis.sqlite` cache (aborted baf2sql
+  generation) is now treated as ABSENT: the plausibility check
+  prevents "convertible" verdicts that then fall back to a missing
+  analysis.baf_idx (real case: Raw_Standards_flavonoids_level_1).
+
+## 2026-12-16c
+- `find_d_folders` reports WHAT an ignored .d folder is missing
+  (diagnostic instead of silent skip).
+
+## 2026-12-16b
+- Bruker stores per-scan collision energies SIGNED (negative in
+  negative polarity): sweep-context sequencing now handles signed
+  CE correctly.
+
+## 2026-12-16a
+- indexedmzML schema compliance: spectrum/@index is the 0-based
+  position, spectrumRef/idRef use real ids, indexListOffset and
+  offsets are BYTE positions, file written in binary mode.
+
+## 2026-12-15a
+- Paraben retention-standard anchors harmonized with
+  standards_bank_builder: NEG runs converted first, consensus
+  steering (re-election of an anchor >30 s from the multi-run
+  consensus when a co-eluting shape-valid cluster exists), and a
+  consolidated `retention_standards.summary` block in the report.
+
+## 2026-12-14c
+- UV apex detection uses a MAD noise floor (median + 8 x MAD)
+  instead of %-of-max: one giant un-saturated peak no longer
+  starves the co-elution guard; the "<3 UV apexes = guard OFF"
+  safety net is now actually enforced.
+
+## 2026-12-14b
+- Adaptive cluster-break threshold for anchor XICs:
+  `PARABEN_GAP_FACTOR` (1.5), tolerance = max(2.0 s, 1.5 x the
+  median MS1 interval of the run). Folders acquired at half the
+  scan rate (2.02 s cycles) no longer lose every anchor.
+
+## 2026-12-14a
+- A multi-run anchor is ALWAYS kept (RT = mean over runs, console
+  note if spread > 15 s); the previous 15 s inter-run spread
+  threshold could silently delete a valid RI anchor.
+
+## 2026-12-12_ct / _de
+- Anchor hardening: an anchor is a CHROMATOGRAPHIC PEAK or nothing
+  (shape test, >= 3 consecutive scans); solvent-front ions can no
+  longer be elected. The 2018 inverted-gain DAD defect is
+  sign-corrected at the chromatogram level before apex detection
+  (bank lineage, `d2mz:trace_uv_defectueuse`).
+
+
 ## 2026-12-09_cq
 - New `--gzip-both` option: with `--gzip`, write the compressed
   `.mzML.gz` / `.mzXML.gz` files AND uncompressed copies of the mzML
