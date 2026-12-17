@@ -67,8 +67,9 @@ lock masses and re-phases each precursor onto the recalibrated MS1 apex.
   measurement data.
 - **Reports**: JSON processing report + `<sample>.precursors.tsv`
 - **Zero dependency**: Python ≥ 3.8, standard library only
-- **Continuous integration**: tests run automatically on every push
-  (Python 3.8 / 3.10 / 3.12) via GitHub Actions, plus end-to-end
+- **Continuous integration**: syntax check, `--help`/`--version` and the
+  full synthetic test suite run automatically on every push (GitHub
+  Actions, Python 3.12 / 3.13, Ubuntu + Windows), plus end-to-end
   validation on real acquisitions (100+ Bruker `.d` folders, including
   12 parabens runs, converted in production without warnings)
 
@@ -146,16 +147,17 @@ mirroring the Zenodo-ready archive layout:
 | `--report` | — | JSON processing report path |
 | `--probe FOLDER.d` | — | diagnostic: dump the calibration records found in this .d folder and exit (no conversion) |
 
-## Outputs per `.d` (inside `<input>/d2mz_output/`)
+## Outputs per `.d` (inside `<input>/d2mz_output_<source-name>/`)
 
-- `converted/<sample>.mzML` — indexedmzML 1.1.0 (little-endian arrays,
+- `analyses/<sample>.mzML` — indexedmzML 1.1.0 (little-endian arrays,
   valid for MZmine, GNPS, MS-DIAL, pyteomics, pymzML…)
-- `converted/<sample>.mzXML` — mzXML 3.2 (network byte order, as per spec)
-- `reports/<sample>.precursors.tsv` — precursor re-phasing table
+- `analyses/<sample>.mzXML` — mzXML 3.2 (network byte order, as per spec)
+- `annexes/TSV/<sample>.precursors.tsv` — precursor re-phasing table
   (declared vs corrected m/z, delta ppm, MS1 intensity)
-- `reports/report.json` — per-file stats incl. lock-mass calibration RMS
-  (before/after); an extra copy can be written with `--report`
-- `reports/CITATION.cff` / `.bib` / `.txt` — how to cite d2mz
+- `annexes/report_<source-name>.json` — per-series processing report
+  incl. lock-mass calibration RMS (before/after); an extra copy can be
+  written with `--report`
+- `annexes/CITATION.cff` / `.bib` / `.txt` — how to cite d2mz
 
 ## Post-run hook: convert automatically on the acquisition PC
 
@@ -249,7 +251,8 @@ offset by 7 ppm), runs the full conversion and asserts: recalibration
 residual < 2 ppm (Bruker's own mass-accuracy guarantee), precursor
 error < 0.2 ppm, valid mzML/mzXML round-trip. The same tests run
 automatically via GitHub Actions (`.github/workflows/tests.yml`) on
-Python 3.8 / 3.10 / 3.12 at each push and pull request. Beyond the
+Python 3.12 / 3.13 (Ubuntu + Windows) at each push and pull request.
+Beyond the
 synthetic harness, every release is validated end to end on real
 Bruker acquisitions (100+ `.d` folders including 12 parabens runs;
 production reports show median ppm residuals below 0.2).
@@ -259,11 +262,21 @@ production reports show median ppm residuals below 0.2).
 ```
 d2mz/
 ├── .github/workflows/tests.yml
-├── .gitignore            (__pycache__/, *.pyc, converted/, report.json)
+├── .gitignore            (__pycache__/, *.pyc, build/, dist/, d2mz_output_*/)
+├── AUTHORS
+├── CHANGELOG.md
+├── CITATION.cff
+├── GITHUB_PAGE.md        (GitHub Pages content)
 ├── LICENSE               (PolyForm-Noncommercial-1.0.0)
 ├── README.md
+├── codemeta.json
+├── docs/                 (explanatory notice, one PDF per release)
 ├── d2mz.py
-└── test_synthetic.py
+├── d2mz.bat / d2mz_drop.bat    (double-click / drag-and-drop launchers)
+├── d2mz_gui.pyw          (tkinter front-end, driven by d2mz.bat)
+├── d2mz_postrun.vb       (DataAnalysis post-run hook)
+├── test_synthetic.py
+└── test_segment_cal.py
 ```
 
 ## Credits & licence
