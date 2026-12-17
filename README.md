@@ -52,7 +52,7 @@ lock masses and re-phases each precursor onto the recalibrated MS1 apex.
   archived or shared. **Retention-index standards attach the same way,
   automatically**: when `parabens` runs (`.d` whose name contains
   "parabens") sit in the folder, d2mz measures the standard series
-  (GallAc, pHOHAc, Me/Et/Pr/Pe/Hex/HepParaben — RI slots 600 to 1400;
+  (GallAc, pHOHAc, Me/Et/Pr/Bu/Pe/Hex/HepParaben — RI slots 600 to 1400;
   RI = 100 × carbons of the p-hydroxybenzoate series, GallAc pinned at
   600 because it elutes before pHOHAc) and pools **all parabens runs of
   the folder, both polarities merged, into a single anchor set**
