@@ -21,11 +21,14 @@ jobs:
           python -c "import ast; ast.parse(open('d2mz.py', encoding='utf-8').read()); print('syntax ok')"
           python d2mz.py --help
           python d2mz.py --version
+      - name: End-to-end test suite (synthetic .d)
+        run: |
+          python test_synthetic.py
       - name: Version declared in the script matches the tag (tags only)
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
-          V=$(python -c "import re; print(re.search(r'__version__ = \"(.+)\"', open('d2mz.py', encoding='utf-8').read()).group(1))")
+          V=$(python -c "import re; print(re.search(r'__version__ = \\\"(.+)\\\"', open('d2mz.py', encoding='utf-8').read()).group(1))")
           TAG="${GITHUB_REF_NAME#v}"
           if [ "$V" != "$TAG" ]; then
             echo "__version__ ($V) != tag ($TAG)"; exit 1
