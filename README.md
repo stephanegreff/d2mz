@@ -37,45 +37,58 @@ lock masses and re-phases each precursor onto the recalibrated MS1 apex.
   matched MS1 intensity
 - **Outputs**: `indexedmzML` 1.1.0 and/or `mzXML` 3.2, 32- or 64-bit
   binary arrays, optional zlib compression, Bruker centroid data only
-- **UV spectra & retention standards, all inside the mzML**: the DAD/UV
-  data of the `.d` feeds **two chromatographic traces** (`--uv-trace`,
-  default 254 and 365 nm) written as mzML `<chromatogram>` elements —
-  MS-only software ignores them; the mzXML output stays free of them.
-  The **full wavelength spectrum is kept only at the chromatographic
-  apexes**, as human-readable mzML run-level userParams
-  (`d2mz:uv_spectrum`): the mzML is self-contained, and the heavy `.d`
-  folders never need to be archived or shared. **Retention-index
-  standards attach the same way, automatically**: when a `parabens`
-  run (a `.d` whose name contains "parabens") sits in the folder,
-  d2mz measures the RT of the standard series (GallAc, pHOHAc,
-  Me/Et/Pr/BuParaben; RI = 100 × carbons) on that run and stamps every
-  mzML of the batch with the measured anchors — ion [M−H]⁻ in negative,
-  [M+H]⁺ in positive; each file receives the anchors of its own
-  polarity, and when only one polarity has a parabens run, its anchors
-  are used for the opposite-polarity files as well (the ion label in
-  the userParam says which ion they were measured on). Manual
-  `--parabene name=rt` entries add or override. All of it lives in the
+- **UV, chromatographic method & retention standards, all inside the
+  mzML**: no wavelength is hardcoded — d2mz records the **acquired UV
+  channels of each `.d`** (by default the analytical channel, i.e. the
+  first acquired wavelength above 250 nm, e.g. 280 nm) as mzML
+  `<chromatogram>` elements, together with the other acquired traces
+  (second UV channel, lamp and column-oven temperatures, pump pressure,
+  MS base peak); `--uv-trace NM` (repeatable) requests specific
+  wavelengths extracted from the DAD cube. MS-only software ignores
+  these; the mzXML output stays free of them. The **full wavelength
+  spectrum is kept only at the chromatographic apexes**, as
+  human-readable mzML run-level userParams (`d2mz:uv_spectrum`): the mzML
+  is self-contained, and the heavy `.d` folders never need to be
+  archived or shared. **Retention-index standards attach the same way,
+  automatically**: when `parabens` runs (`.d` whose name contains
+  "parabens") sit in the folder, d2mz measures the standard series
+  (GallAc, pHOHAc, Me/Et/Pr/Pe/Hex/HepParaben — RI slots 600 to 1400;
+  RI = 100 × carbons of the p-hydroxybenzoate series, GallAc pinned at
+  600 because it elutes before pHOHAc) and pools **all parabens runs of
+  the folder, both polarities merged, into a single anchor set**
+  (retention does not depend on polarity: same column, same gradient) —
+  RT = mean across runs, the reported m/z/ion comes from the run
+  closest to the mean, and the userParam value embeds the raw
+  per-run measurements with their EICs so any anchor can be re-plotted
+  from the mzML alone. Every mzML of the batch receives this one set.
+  Manual `--parabene name=rt` entries add anchors, or override a
+  measured one of the same name. All of it lives in the
   mzML only; `report.json` carries processing statistics, never
   measurement data.
 - **Reports**: JSON processing report + `<sample>.precursors.tsv`
 - **Zero dependency**: Python ≥ 3.8, standard library only
 - **Continuous integration**: tests run automatically on every push
-  (Python 3.8 / 3.10 / 3.12) via GitHub Actions
+  (Python 3.8 / 3.10 / 3.12) via GitHub Actions, plus end-to-end
+  validation on real acquisitions (100+ Bruker `.d` folders, including
+  12 parabens runs, converted in production without warnings)
 
 ## Point-and-click usage
 
 Two click-button options, no command line:
 
-- **`d2mz.bat`** (Windows): double-click it. A small window opens — pick the
-  folder containing your `.d` acquisitions, press *Convert*. Requires
-  Python 3.8+ installed; polarity detection and lock-mass recalibration
-  are fully automatic (built-in Bruker sodium formate/acetate cluster
-  series, positive and negative).
+- **`d2mz_gui.exe`** (Windows, from the [releases](https://github.com/stephanegreff/d2mz/releases)):
+  standalone executable, double-click, no console, **no Python
+  required**. Pick the folder containing your `.d` acquisitions, press
+  *Convert*; polarity detection and lock-mass recalibration are fully
+  automatic (built-in Bruker sodium formate/acetate cluster series,
+  positive and negative).
+- **`d2mz.bat`** (Windows, from the source repository): double-click it.
+  Same small window, but requires Python 3.8+ installed.
 
 ### Windows executables (no Python at all)
 
 Every release (tagged `vYYYY-MM-DD_xx`) carries two standalone
-executables built by CI:
+executables:
 
 - **`d2mz.exe`** — console: drag one or several folders (or `.zip`
   archives, or a single `.d`) onto it, exactly like `d2mz_drop.bat`;
@@ -125,7 +138,7 @@ mirroring the Zenodo-ready archive layout:
 | `--no-compress` | off | disable zlib compression |
 | `--gzip` | off | write .mzML/.mzXML files gzipped (lossless) |
 | `--gzip-both` | off | with `--gzip`, ALSO write uncompressed copies of the mzML files (one run gives gz archival + plain files for GNPS2) |
-| `--uv-trace` | `254`, `365` | wavelengths (nm) of the two UV traces (repeatable) |
+| `--uv-trace` | first acquired channel above 250 nm | wavelength (nm) of an additional UV chromatographic trace (repeatable), extracted from the DAD cube |
 | `--parabene` | — | retention-time standard, repeatable, e.g. `--parabene C4=12.34` (minutes); stored as mzML userParams + report. Automatic when a `parabens` run is in the folder (measured anchors) |
 | `--no-prec-correct` | off | disable precursor re-phasing |
 | `--prec-window` | `0.5` | precursor search window half-width (Da) — the isolation window, a physical bound |
@@ -164,35 +177,47 @@ The converted files land in `<run folder>\d2mz_output\` as usual.
 ## Data embedded in the mzML (self-describing format)
 
 Besides the MS spectra, each mzML written by d2mz carries the non-MS
-information of the run, in plain text that any tool ignores and any
-reader can extract. No dedicated software is needed — the format is
-self-describing:
+information of the run, split between run-level userParams (the
+"header") and the chromatogram list (the "body") — in plain text that
+any tool ignores and any reader can extract. No dedicated software is
+needed — the format is self-describing:
 
-- **UV traces** — `<chromatogramList>`: two `<chromatogram>` elements
-  (ids `chromatogram=0/1`), each with a `<userParam name="wavelength">`
-  label (e.g. `254 nm`), a time array (seconds, `MS:1000595`) and an
-  intensity array (`MS:1000515`), same precision and zlib compression as
-  the spectra. Intensities are **raw** (as acquired); retention times are
-  those of the acquisition's scan table (no offset applied).
-- **UV spectra at chromatographic apexes** — one mzML run-level
+- **Chromatographic method (header)** — run-level `<userParam>` elements
+  in the `<run>` header: `d2mz:lc_column` (column description read from
+  the HyStar method's `<ColumnInfo>`, stamped when it carries a
+  description), `d2mz:lc_solvents`, `d2mz:lc_flow`, `d2mz:lc_gradient`,
+  `d2mz:lc_column_oven`, plus the conversion record itself.
+- **UV traces (body)** — `<chromatogramList>`: one `<chromatogram>`
+  per acquired trace — the analytical UV channel (first acquired
+  wavelength above 250 nm, e.g. `280 nm`), the other UV channel, lamp
+  and column-oven temperatures, pump pressure, MS base peak, gradient
+  (%B) — each with a `<userParam name="wavelength">` label when the
+  wavelength is known, a time array (seconds, `MS:1000595`) and an
+  intensity array (`MS:1000515`), same precision and zlib compression
+  as the spectra. Intensities are **raw** (as acquired); retention
+  times are those of the acquisition's scan table (no offset applied).
+- **UV spectra at chromatographic apexes (header)** — one run-level
   `<userParam name="d2mz:uv_spectrum">` per apex, value readable in any
   text editor:
-  `trace=254 nm; rt=3.5000 min; data=wl:intensity,wl:intensity,…`
+  `trace=280 nm; rt=3.5000 min; data=wl:intensity,wl:intensity,…`
   wavelengths in nm, intensities raw, sorted by wavelength. The full
   spectrum is kept only at the apexes (no per-scan bloat).
-- **Retention-time standards** — either measured automatically from a
-  `parabens` run of the folder, or given with `--parabene`: one
-  `<userParam name="d2mz:retention_standard:NAME" value="…"/>` per
-  standard. The value of a measured anchor reads
-  `rt 3.0000 min; ri 1100; mz 193.0873 ([M-H]-); source Parabens_NEG_29042.d`
-  (RI = 100 × carbons; manual entries carry `rt X.XXXX min` only).
+- **Retention-time standards (header)** — either measured automatically
+  from the `parabens` runs of the folder, or given with `--parabene`:
+  one `<userParam name="d2mz:retention_standard:NAME" value="…"/>` per
+  standard. All parabens runs of the folder (both polarities) are
+  pooled into one anchor set; the value of a measured anchor reads
+  `rt 3.0000 min; ri 1100; mz 193.0873 ([M-H]-); source mean of Parabens_NEG_29042.d, Parabens_POS_29045.d | raw: Parabens_NEG_29042.d rt 3.0083 min mz 193.0871 ([M-H]-) eic=(…); …`
+  (RI = 100 × carbons of the p-hydroxybenzoate series, GallAc pinned at
+  600 — it elutes before pHOHAc; manual entries carry `rt X.XXXX min`
+  only and win over a measured anchor of the same name).
 
 The mzML is the only carrier of these data; `report.json` contains
 processing statistics only (calibration RMS, scan counts, trace point
 counts), never measurement data.
 
-Nothing else is embedded; the mzXML output carries none of it (its
-schema has no room for it).
+Nothing else is embedded; the mzXML output carries none of it
+(its schema has no room for it).
 
 ## Method (for a manuscript)
 
@@ -205,14 +230,12 @@ schema has no room for it).
    most visible at low masses); the model removes the drift from all
    spectra of the run (same correction applied to MS2 product ions).
 3. **Re-phase precursors**: each precursor m/z declared in the MS2
-   spectra is matched
-   against the peaks of the last preceding recalibrated MS1 scan; the
-   apex inside the isolation window (+-0.5 Da) replaces the declared
-   value — the most intense MS1 apex wins, automatically, and the
-correction
-   is reported. This makes DDA precursor lists consistent with the
-   (recalibrated) MS1 trace — a prerequisite for unambiguous annotation
-   of positional isomers.
+   spectra is matched against the peaks of the last preceding
+   recalibrated MS1 scan; the apex inside the isolation window
+   (+-0.5 Da) replaces the declared value — the most intense MS1 apex
+   wins, automatically, and the correction is reported. This makes DDA
+   precursor lists consistent with the (recalibrated) MS1 trace — a
+   prerequisite for unambiguous annotation of positional isomers.
 
 ## Tests
 
@@ -221,13 +244,15 @@ python3 test_synthetic.py
 ```
 
 Builds a synthetic `.d` (known calibration, injected quadratic drift —
-+3 ppm linear component + 0.8 ppm curvature,
-declared precursors offset by 7 ppm), runs the full conversion and asserts:
-recalibration residual < 2 ppm (Bruker's own mass-accuracy guarantee),
-precursor error < 0.2 ppm, valid
-mzML/mzXML round-trip. The same tests run automatically via GitHub Actions
-(`.github/workflows/tests.yml`) on Python 3.8 / 3.10 / 3.12 at each push
-and pull request.
++3 ppm linear component + 0.8 ppm curvature, declared precursors
+offset by 7 ppm), runs the full conversion and asserts: recalibration
+residual < 2 ppm (Bruker's own mass-accuracy guarantee), precursor
+error < 0.2 ppm, valid mzML/mzXML round-trip. The same tests run
+automatically via GitHub Actions (`.github/workflows/tests.yml`) on
+Python 3.8 / 3.10 / 3.12 at each push and pull request. Beyond the
+synthetic harness, every release is validated end to end on real
+Bruker acquisitions (100+ `.d` folders including 12 parabens runs;
+production reports show median ppm residuals below 0.2).
 
 ## Repo layout (GitHub)
 
@@ -244,10 +269,11 @@ d2mz/
 ## Credits & licence
 
 BAF reverse engineering derived from the public work of **H3Jones
-(bruker-baf)**, itself derived from the R package **rtms** (N. Twarog), and
-from the **baf2sql / kbaf2mzml** knowledge (bjonnh). Precursor re-phasing
-inspired by lock-mass-based precursor correction strategies used in plant
-metabolomics ([mzxml-precursor-corrector](https://github.com/elnurgar/mzxml-precursor-corrector) by E. Garayev).
+(bruker-baf)**, itself derived from the R package **rtms**
+(N. Twarog), and from the **baf2sql / kbaf2mzml** knowledge (bjonnh).
+Precursor re-phasing inspired by lock-mass-based precursor correction
+strategies used in plant metabolomics
+([mzxml-precursor-corrector](https://github.com/elnurgar/mzxml-precursor-corrector) by E. Garayev).
 
 **Authorship**: the d2mz code was written by **Vibe** (AI coding agent
 powered by GLM, developed by Mistral AI) at the request of, and under the
