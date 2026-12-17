@@ -284,7 +284,7 @@ files generated in every `reports/` folder.
 **Transparency**: d2mz was developed through an interactive collaboration
 between Stéphane GREFF (IMBE, Marseille) and Vibe, across successive versions
 since November 2026, each version being validated by automated tests before
-release. The explanatory notice (`docs/d2mz_explication.pdf`) was likewise
+release. The explanatory notice (`docs/d2mz_explication_2026-12-16h.pdf`) was likewise
 written by Vibe from the source code of each version.
 
 **Funding**: This work was developed within the BeeMed project, funded by the French National Research Programme for Environmental and Occupational Health (PNR EST) of ANSES (project 22-EST-063).
